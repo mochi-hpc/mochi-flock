@@ -20,8 +20,9 @@ typedef py11::capsule pymargo_instance_id;
 #define MID2CAPSULE(__mid)   py11::capsule((void*)(__mid), "margo_instance_id")
 #define CAPSULE2MID(__caps)  (margo_instance_id)(__caps)
 
-// Static storage for the exception class (needed for exception translator)
-static py11::object flock_exception_class;
+// Exception class used by the exception translator. The reference is never
+// released: a static py11::object would be destroyed at exit, without the GIL.
+static py11::handle flock_exception_class;
 
 // Iterator helper for MembersProxy
 struct MembersIterator {
@@ -85,7 +86,7 @@ class Exception(RuntimeError):
 )", m.attr("__dict__"));
 
     // Store reference in static variable for the translator
-    flock_exception_class = m.attr("Exception");
+    flock_exception_class = py11::object(m.attr("Exception")).release();
 
     // Register exception translator
     py11::register_exception_translator([](std::exception_ptr p) {
