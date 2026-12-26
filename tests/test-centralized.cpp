@@ -254,3 +254,56 @@ TEST_CASE("Test group handle for centralized group", "[centralize]") {
         flock_group_view_clear(&view);
     }
 }
+
+TEST_CASE("Refused join is reported to the joining provider", "[centralize]") {
+
+    auto context = std::make_unique<TestContext>();
+
+    char self_addr[256];
+    hg_size_t self_addr_size = 256;
+    margo_addr_to_string(context->mid, self_addr, &self_addr_size, context->addr);
+
+    // long ping interval so that no member is declared dead during the test
+    std::stringstream ss;
+    ss << R"({"group":{"type":"centralized","config":{
+                "ping_interval_ms": 60000.0,
+                "primary_address": ")" << self_addr << R"(",
+                "primary_provider_id": 1}}})";
+    auto config = ss.str();
+
+    // the primary's view already contains (self_addr, 2)
+    flock_group_view_t primary_view = FLOCK_GROUP_VIEW_INITIALIZER;
+    flock_group_view_add_member(&primary_view, self_addr, 1);
+    flock_group_view_add_member(&primary_view, self_addr, 2);
+    struct flock_provider_args primary_args = FLOCK_PROVIDER_ARGS_INIT;
+    primary_args.initial_view = &primary_view;
+    flock_provider_t primary = nullptr;
+    REQUIRE(flock_provider_register(
+        context->mid, 1, config.c_str(), &primary_args, &primary) == FLOCK_SUCCESS);
+
+    // provider 2 does not list itself in its view, so it asks to join,
+    // and the primary refuses since it is already a member
+    flock_group_view_t join_view = FLOCK_GROUP_VIEW_INITIALIZER;
+    flock_group_view_add_member(&join_view, self_addr, 1);
+    struct flock_provider_args join_args = FLOCK_PROVIDER_ARGS_INIT;
+    join_args.initial_view = &join_view;
+    flock_provider_t joiner = nullptr;
+    REQUIRE(flock_provider_register(
+        context->mid, 2, config.c_str(), &join_args, &joiner) == FLOCK_ERR_OP_FORBIDDEN);
+    REQUIRE(joiner == nullptr);
+
+    // the refused provider must not have affected the group
+    flock_client_t client;
+    REQUIRE(flock_client_init(context->mid, ABT_POOL_NULL, &client) == FLOCK_SUCCESS);
+    flock_group_handle_t rh;
+    REQUIRE(flock_group_handle_create(client,
+            context->addr, 1, FLOCK_MODE_INIT_UPDATE, &rh) == FLOCK_SUCCESS);
+    flock_group_view_t view = FLOCK_GROUP_VIEW_INITIALIZER;
+    REQUIRE(flock_group_get_view(rh, &view) == FLOCK_SUCCESS);
+    REQUIRE(flock_group_view_member_count(&view) == 2);
+    flock_group_view_clear(&view);
+
+    REQUIRE(flock_group_handle_release(rh) == FLOCK_SUCCESS);
+    REQUIRE(flock_client_finalize(client) == FLOCK_SUCCESS);
+    REQUIRE(flock_provider_destroy(primary) == FLOCK_SUCCESS);
+}

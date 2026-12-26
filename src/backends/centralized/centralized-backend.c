@@ -27,6 +27,7 @@ typedef struct centralized_context {
     struct json_object*  config;
     ABT_mutex_memory     config_mtx;
     bool                 is_primary;
+    bool                 join_failed; /* we never became a member */
     struct {
         hg_addr_t        address;
         char*            address_str;
@@ -549,6 +550,7 @@ static flock_return_t centralized_create_group(
         if(ret != FLOCK_SUCCESS) {
             // LCOV_EXCL_START
             margo_error(mid, "[flock] Could not join existing group");
+            ctx->join_failed = true;
             goto error;
             // LCOV_EXCL_STOP
         }
@@ -897,6 +899,7 @@ static void join_rpc_ult(hg_handle_t h)
         FLOCK_GROUP_VIEW_UNLOCK(&ctx->view);
         margo_error(ctx->mid, "[flock] Provider (%s, %u) already part of the group",
                     address, in.provider_id);
+        out.ret = FLOCK_ERR_OP_FORBIDDEN;
         goto finish;
     }
     flock_member_t* member = flock_group_view_add_member(&ctx->view, address, provider_id);
@@ -978,6 +981,9 @@ static flock_return_t join(centralized_context* ctx, uint16_t provider_id)
         goto finish;
         // LCOV_EXCL_STOP
     }
+    ret = (flock_return_t)out.ret;
+    if(ret != FLOCK_SUCCESS)
+        margo_error(ctx->mid, "[flock] Primary member refused the join request");
     out.view = NULL;
     margo_free_output(handle, &out);
 
@@ -1136,7 +1142,7 @@ static flock_return_t centralized_destroy_group(void* ctx)
         margo_timer_cancel_many(num_timers, timers);
         free(timers);
         FLOCK_GROUP_VIEW_UNLOCK(&context->view);
-    } else {
+    } else if(!context->join_failed) {
         leave(ctx);
     }
 
