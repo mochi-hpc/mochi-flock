@@ -23,7 +23,7 @@
  */
 typedef struct centralized_context {
     margo_instance_id    mid;
-    uint64_t             rank;
+    uint16_t             provider_id; /* of this provider */
     struct json_object*  config;
     ABT_mutex_memory     config_mtx;
     bool                 is_primary;
@@ -66,20 +66,15 @@ typedef struct member_state {
     hg_addr_t            address;
     margo_timer_t        ping_timer;
     _Atomic bool         in_timer_callback;
+    _Atomic bool         removed; /* removed from the view while in_timer_callback */
     double               last_ping_timestamp;
     hg_handle_t          last_ping_handle;
     uint8_t              num_ping_timeouts;
     ABT_mutex_memory     mtx;
 } member_state;
 
-static inline void member_state_free(void* args)
+static inline void member_state_release(member_state* state)
 {
-    member_state* state = (member_state*)args;
-    if(!state) return;
-    ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
-    if(state->last_ping_handle) {
-        HG_Cancel(state->last_ping_handle);
-    }
     if(state->ping_timer) {
         if(!state->in_timer_callback)
             margo_timer_cancel(state->ping_timer);
@@ -87,9 +82,24 @@ static inline void member_state_free(void* args)
         state->ping_timer = MARGO_TIMER_NULL;
     }
     margo_addr_free(state->context->mid, state->address);
-    ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
     free(state->address_str);
     free(state);
+}
+
+static inline void member_state_free(void* args)
+{
+    member_state* state = (member_state*)args;
+    if(!state) return;
+    ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
+    if(state->in_timer_callback) {
+        /* the ping timer callback is still using the state, it will release it */
+        if(state->last_ping_handle) HG_Cancel(state->last_ping_handle);
+        state->removed = true;
+        ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
+        return;
+    }
+    ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
+    member_state_release(state);
 }
 
 /* Concurrency guard for teardown.
@@ -459,6 +469,7 @@ static flock_return_t centralized_create_group(
        goto error;
     }
     ctx->mid = mid;
+    ctx->provider_id = args->provider_id;
 
     ctx->is_primary = (primary_member->provider_id == args->provider_id)
                    && (strcmp(primary_member->address, args->self_addr_str) == 0);
@@ -615,6 +626,9 @@ static void ping_timer_callback(void* args)
     state->last_ping_handle = HG_HANDLE_NULL;
     ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
 
+    // the member left while we were pinging it
+    if(state->removed) goto release_state;
+
     // request was canceled, we need to terminate
     if(hret == HG_CANCELED) {
         state->in_timer_callback = false;
@@ -633,10 +647,16 @@ static void ping_timer_callback(void* args)
             "[flock] Ping to member (%s, %d) timed out %d times, "
             "considering the member dead.", address, provider_id, context->ping_max_num_timeouts);
         FLOCK_GROUP_VIEW_LOCK(&context->view);
+        if(state->removed) { // the member left while we were waiting for the lock
+            FLOCK_GROUP_VIEW_UNLOCK(&context->view);
+            free(address);
+            goto release_state;
+        }
         flock_member_t* member_to_remove = flock_group_view_find_member(&context->view, address, provider_id);
         if(member_to_remove)
             flock_group_view_remove_member(&context->view, member_to_remove);
         FLOCK_GROUP_VIEW_UNLOCK(&context->view);
+        if(state->removed) member_state_release(state);
 
         if(context->member_update_callback) {
             (context->member_update_callback)(
@@ -650,7 +670,6 @@ static void ping_timer_callback(void* args)
     }
 
 restart_timer:
-    state->in_timer_callback = false;
     now = ABT_get_wtime();
     next_ping_ms = RAND_BETWEEN(
         state->context->ping_interval_ms_min,
@@ -659,12 +678,22 @@ restart_timer:
     state->last_ping_timestamp = now;
     if(next_ping_ms <= 0) next_ping_ms = 1.0;
     ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
+    if(state->removed) {
+        ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
+        goto release_state;
+    }
+    state->in_timer_callback = false;
     /* Do not re-arm once teardown has started: destroy_group has (or will) cancel
      * the timers and will free this member_state after we drain. */
     if(state->ping_timer && !ctx->shutting_down) {
         margo_timer_start(state->ping_timer, next_ping_ms);
     }
     ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&state->mtx));
+    centralized_handler_exit(ctx);
+    return;
+
+release_state:
+    member_state_release(state);
     centralized_handler_exit(ctx);
 }
 
@@ -788,7 +817,7 @@ static void leave_rpc_ult(hg_handle_t h)
     bool active  = counted && centralized_handler_enter(ctx);
     if(!active) goto finish;
 
-    /* the leaving provider sent its rank */
+    /* the leaving provider sent its provider id */
     hg_return_t hret = margo_get_input(h, &in);
     if(hret != HG_SUCCESS) {
         // LCOV_EXCL_START
@@ -835,7 +864,8 @@ static flock_return_t leave(centralized_context* ctx)
     hret = margo_create(ctx->mid, ctx->primary.address, ctx->leave_rpc_id, &handle);
     if(hret != HG_SUCCESS) goto finish;
 
-    margo_provider_forward_timed(ctx->primary.provider_id, handle, &ctx->rank, 1000.0);
+    leave_in_t in = { .provider_id = ctx->provider_id };
+    margo_provider_forward_timed(ctx->primary.provider_id, handle, &in, 1000.0);
 
 finish:
     if(handle) margo_destroy(handle);
