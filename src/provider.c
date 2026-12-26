@@ -266,6 +266,8 @@ flock_return_t flock_provider_register(
     p->provider_id = provider_id;
     p->pool        = a.pool;
     p->filename    = filename ? strdup(filename) : NULL;
+    /* released by flock_finalize_provider, including if registration fails */
+    margo_instance_ref_incr(mid);
 
     ABT_rwlock_create(&p->update_callbacks_lock);
     p->update_callbacks = NULL;
@@ -345,8 +347,6 @@ flock_return_t flock_provider_register(
     if(provider)
         *provider = p;
 
-    margo_instance_ref_incr(mid);
-
     margo_trace(mid, "[flock] Provider registered with ID %d", (int)provider_id);
 
 finish:
@@ -376,7 +376,9 @@ static void flock_finalize_provider(void* p)
     /* Deregister the provider's own RPCs and identity. get_view is currently the
      * only flock-owned RPC; register any others here and deregister them too. */
     margo_provider_deregister_identity(provider->mid, provider->provider_id);
-    margo_deregister(provider->mid, provider->get_view_id);
+    /* get_view_id is 0 if registration failed before the RPC was registered */
+    if(provider->get_view_id)
+        margo_deregister(provider->mid, provider->get_view_id);
 
     /* destroy the gateway's context */
     if(provider->gateway)
