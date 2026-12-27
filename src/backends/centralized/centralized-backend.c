@@ -1136,8 +1136,9 @@ static void membership_update_rpc_ult(hg_handle_t h)
             ctx->callback_context, in.update, in.address, in.provider_id);
     }
 
-finish:
     margo_free_input(h, &in);
+
+finish:
     margo_respond(h, &out);
     margo_destroy(h);
     if(counted) centralized_handler_exit(ctx);
@@ -1208,6 +1209,7 @@ static flock_return_t centralized_destroy_group(void* ctx)
     if(context->get_view_rpc_id) margo_register_data(context->mid, context->get_view_rpc_id, NULL, NULL);
     if(context->membership_update_rpc_id) margo_register_data(context->mid, context->membership_update_rpc_id, NULL, NULL);
     if(context->leave_rpc_id) margo_register_data(context->mid, context->leave_rpc_id, NULL, NULL);
+    if(context->join_rpc_id) margo_register_data(context->mid, context->join_rpc_id, NULL, NULL);
     centralized_drain_inflight(context);
 
     // Now that no timer callback is running, free the member states (which
