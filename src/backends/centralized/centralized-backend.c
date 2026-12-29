@@ -153,6 +153,23 @@ static inline void centralized_handler_exit(centralized_context* ctx)
     centralized_inflight_decr(ctx);
 }
 
+/* Protects the context attached to the RPCs. Getting it and counting the handler
+ * must be one step with respect to centralized_destroy_group, otherwise the context
+ * could be freed in between. The mutex cannot live in the context. */
+static ABT_mutex_memory g_centralized_attach_mtx = ABT_MUTEX_INITIALIZER;
+
+/* Returns the context of the RPC, or NULL if destroy_group has detached it. A
+ * non-NULL context is counted and must be released with centralized_handler_exit().
+ * *active is set to true if the backend is not shutting down. */
+static inline centralized_context* centralized_handler_acquire(
+        margo_instance_id mid, hg_id_t id, bool* active) {
+    ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&g_centralized_attach_mtx));
+    centralized_context* ctx = (centralized_context*)margo_registered_data(mid, id);
+    *active = ctx && centralized_handler_enter(ctx);
+    ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&g_centralized_attach_mtx));
+    return ctx;
+}
+
 /* Block until no RPC handler / timer callback is in flight. Waits on a condition
  * variable (not margo_thread_sleep) so it also works when called from a Margo
  * finalization callback, where the progress loop is already stopped. */
@@ -704,7 +721,8 @@ static void ping_rpc_ult(hg_handle_t h)
 {
     margo_instance_id mid = margo_hg_handle_get_instance(h);
     const struct hg_info* info = margo_get_info(h);
-    centralized_context* ctx = margo_registered_data(mid, info->id);
+    bool active = false;
+    centralized_context* ctx = centralized_handler_acquire(mid, info->id, &active);
 
     /* Count this handler while it runs (ctx == NULL means destroy_group already
      * detached ctx). This is the primary's liveness probe of a secondary: a
@@ -714,7 +732,6 @@ static void ping_rpc_ult(hg_handle_t h)
      * never deregisters the RPC (it only nulls the data), so no freed state is
      * touched -- the primary's ping timeout simply fires. */
     bool counted = ctx != NULL;
-    bool active  = counted && centralized_handler_enter(ctx);
     if(active) {
         uint64_t digest = 0;
         margo_get_input(h, &digest);
@@ -741,7 +758,8 @@ static void get_view_rpc_ult(hg_handle_t h)
 
     /* find the context */
     const struct hg_info* info = margo_get_info(h);
-    centralized_context* ctx = (centralized_context*)margo_registered_data(mid, info->id);
+    bool active = false; // unused: this RPC responds even when shutting down
+    centralized_context* ctx = centralized_handler_acquire(mid, info->id, &active);
 
     /* Always respond: the caller's get_view forward has no timeout, so a missing
      * response would hang it. The RPC is never deregistered (destroy_group only
@@ -751,7 +769,6 @@ static void get_view_rpc_ult(hg_handle_t h)
      * empty view. */
     bool counted = ctx != NULL;
     if(counted) {
-        centralized_handler_enter(ctx);
         margo_respond(h, &ctx->view);
         centralized_handler_exit(ctx);
     } else {
@@ -809,14 +826,14 @@ static void leave_rpc_ult(hg_handle_t h)
 
     /* find the context */
     const struct hg_info* info = margo_get_info(h);
-    centralized_context* ctx = (centralized_context*)margo_registered_data(mid, info->id);
+    bool active = false;
+    centralized_context* ctx = centralized_handler_acquire(mid, info->id, &active);
 
     /* Count this handler while it runs (ctx == NULL means destroy_group already
      * detached ctx). Do the work only when not tearing down, but ALWAYS respond:
      * the RPC is never deregistered, so margo_respond stays valid and a prompt
      * response avoids blocking the leaving peer during teardown. */
     bool counted = ctx != NULL;
-    bool active  = counted && centralized_handler_enter(ctx);
     if(!active) goto finish;
 
     /* the leaving provider sent its provider id */
@@ -894,14 +911,14 @@ static void join_rpc_ult(hg_handle_t h)
 
     /* find the context */
     const struct hg_info* info = margo_get_info(h);
-    centralized_context* ctx = (centralized_context*)margo_registered_data(mid, info->id);
+    bool active = false;
+    centralized_context* ctx = centralized_handler_acquire(mid, info->id, &active);
 
     /* Count this handler while it runs (ctx == NULL means destroy_group already
      * detached ctx). If the backend is tearing down, refuse the join but ALWAYS
      * respond: the RPC is never deregistered, so margo_respond stays valid and a
      * prompt response avoids blocking the joining peer during teardown. */
     bool counted = ctx != NULL;
-    bool active  = counted && centralized_handler_enter(ctx);
     if(!active) { out.ret = FLOCK_ERR_OP_FORBIDDEN; goto finish; }
 
     /* convert incoming address into a string */
@@ -1105,14 +1122,14 @@ static void membership_update_rpc_ult(hg_handle_t h)
 
     /* find the context */
     const struct hg_info* info = margo_get_info(h);
-    centralized_context* ctx = (centralized_context*)margo_registered_data(mid, info->id);
+    bool active = false;
+    centralized_context* ctx = centralized_handler_acquire(mid, info->id, &active);
 
     /* Count this handler while it runs (ctx == NULL means destroy_group already
      * detached ctx). Do the work only when not tearing down, but ALWAYS respond:
      * the RPC is never deregistered, so margo_respond stays valid and a prompt
      * response avoids blocking the primary's broadcast during teardown. */
     bool counted = ctx != NULL;
-    bool active  = counted && centralized_handler_enter(ctx);
     if(!active) goto finish;
 
     hret = margo_get_input(h, &in);
@@ -1189,27 +1206,20 @@ static flock_return_t centralized_destroy_group(void* ctx)
     // a NULL free-callback, so this does not free ctx; we free it below. The
     // RPCs are torn down for real when the margo instance is finalized.
     //
-    // Ordering is still critical:
-    //   1. drain every in-flight handler FIRST -- each one is counted for its
-    //      whole lifetime (through margo_respond/margo_destroy), and any handler
-    //      that started responding did so before observing shutting_down, so it
-    //      is guaranteed to be counted here;
-    //   2. detach ctx from the RPCs -- after this every new handler reads a NULL
-    //      ctx and bails before it touches ctx;
-    //   3. drain a second time -- this catches the narrow window where a handler
-    //      was dispatched between the first drain and the detach; it only waits
-    //      for that handler to release its ctx reference. This second drain
-    //      converges because step 2 stops any further handler from using ctx.
+    // The detach is done under the mutex that handlers hold to get ctx and count
+    // themselves (see centralized_handler_acquire): every handler either is
+    // counted before the detach, and waited for below, or reads a NULL ctx.
     //
     // The drain waits on a condition variable rather than margo_thread_sleep():
     // this function can run from a Margo finalization callback, at which point the
     // progress loop is already stopped and margo timers would never fire.
-    centralized_drain_inflight(context);
+    ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&g_centralized_attach_mtx));
     if(context->ping_rpc_id) margo_register_data(context->mid, context->ping_rpc_id, NULL, NULL);
     if(context->get_view_rpc_id) margo_register_data(context->mid, context->get_view_rpc_id, NULL, NULL);
     if(context->membership_update_rpc_id) margo_register_data(context->mid, context->membership_update_rpc_id, NULL, NULL);
     if(context->leave_rpc_id) margo_register_data(context->mid, context->leave_rpc_id, NULL, NULL);
     if(context->join_rpc_id) margo_register_data(context->mid, context->join_rpc_id, NULL, NULL);
+    ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&g_centralized_attach_mtx));
     centralized_drain_inflight(context);
 
     // Now that no timer callback is running, free the member states (which
