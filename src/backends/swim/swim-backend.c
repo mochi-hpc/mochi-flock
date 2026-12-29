@@ -161,6 +161,23 @@ static inline void swim_handler_exit(swim_context* ctx) {
     swim_inflight_decr(ctx);
 }
 
+/* Protects the context attached to the RPCs. Getting it and counting the handler
+ * must be one step with respect to swim_destroy_group, otherwise the context
+ * could be freed in between. The mutex cannot live in the context. */
+static ABT_mutex_memory g_swim_attach_mtx = ABT_MUTEX_INITIALIZER;
+
+/* Returns the context of the RPC, or NULL if destroy_group has detached it. A
+ * non-NULL context is counted and must be released with swim_handler_exit().
+ * *active is set to true if the backend is not shutting down. */
+static inline swim_context* swim_handler_acquire(
+        margo_instance_id mid, hg_id_t id, bool* active) {
+    ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&g_swim_attach_mtx));
+    swim_context* ctx = (swim_context*)margo_registered_data(mid, id);
+    *active = ctx && swim_handler_enter(ctx);
+    ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&g_swim_attach_mtx));
+    return ctx;
+}
+
 /* Block until no RPC handler / timer callback is in flight. Waits on a condition
  * variable (not margo_thread_sleep) so it also works when called from a Margo
  * finalization callback, where the progress loop is already stopped. */
@@ -307,7 +324,8 @@ static DECLARE_MARGO_RPC_HANDLER(ping_rpc_ult)
 static void ping_rpc_ult(hg_handle_t h) {
     margo_instance_id mid = margo_hg_handle_get_instance(h);
     const struct hg_info* info = margo_get_info(h);
-    swim_context* ctx = (swim_context*)margo_registered_data(mid, info->id);
+    bool active = false;
+    swim_context* ctx = swim_handler_acquire(mid, info->id, &active);
 
     swim_ping_in_t in = {0};
     swim_ping_out_t out = {0};
@@ -320,7 +338,6 @@ static void ping_rpc_ult(hg_handle_t h) {
      * only nulls the data), so staying silent here is safe -- it touches no freed
      * mercury state, it just lets the prober's (short) ping timeout fire. */
     bool counted = ctx != NULL;
-    bool active  = counted && swim_handler_enter(ctx);
     if(!active)
         goto finish;
 
@@ -359,7 +376,8 @@ static DECLARE_MARGO_RPC_HANDLER(ping_req_rpc_ult)
 static void ping_req_rpc_ult(hg_handle_t h) {
     margo_instance_id mid = margo_hg_handle_get_instance(h);
     const struct hg_info* info = margo_get_info(h);
-    swim_context* ctx = (swim_context*)margo_registered_data(mid, info->id);
+    bool active = false;
+    swim_context* ctx = swim_handler_acquire(mid, info->id, &active);
 
     swim_ping_req_in_t in = {0};
     swim_ping_req_out_t out = {0};
@@ -372,7 +390,6 @@ static void ping_req_rpc_ult(hg_handle_t h) {
      * active) and the requester's short ping-req timeout fires. Not responding is
      * safe: destroy_group never deregisters the RPC, so no freed state is touched. */
     bool counted = ctx != NULL;
-    bool active  = counted && swim_handler_enter(ctx);
     if(!active)
         goto finish;
 
@@ -457,7 +474,8 @@ static DECLARE_MARGO_RPC_HANDLER(announce_rpc_ult)
 static void announce_rpc_ult(hg_handle_t h) {
     margo_instance_id mid = margo_hg_handle_get_instance(h);
     const struct hg_info* info = margo_get_info(h);
-    swim_context* ctx = (swim_context*)margo_registered_data(mid, info->id);
+    bool active = false;
+    swim_context* ctx = swim_handler_acquire(mid, info->id, &active);
 
     swim_announce_in_t in = {0};
 
@@ -466,7 +484,6 @@ static void announce_rpc_ult(hg_handle_t h) {
      * the RPC is never deregistered, so margo_respond stays valid and a prompt
      * response avoids peer forward timeouts during teardown. */
     bool counted = ctx != NULL;
-    bool active  = counted && swim_handler_enter(ctx);
     if(!active)
         goto finish;
 
@@ -1268,21 +1285,14 @@ static flock_return_t swim_destroy_group(void* ctx_ptr) {
      * a NULL free-callback, so this does not free ctx; we free it below. The
      * RPCs are torn down for real when the margo instance is finalized.
      *
-     * Ordering is still critical:
-     *   1. drain every in-flight handler FIRST -- each one is counted for its
-     *      whole lifetime (through margo_respond/margo_destroy), and any handler
-     *      that started responding did so before observing shutting_down, so it
-     *      is guaranteed to be counted here;
-     *   2. detach ctx from the RPCs -- after this every new handler reads a NULL
-     *      ctx and bails before it touches ctx;
-     *   3. drain a second time -- this catches the narrow window where a handler
-     *      was dispatched between the first drain and the detach; it only waits
-     *      for that handler to release its ctx reference. This second drain
-     *      converges because step 2 stops any further handler from using ctx. */
-    swim_drain_inflight(ctx);
+     * The detach is done under the mutex that handlers hold to get ctx and count
+     * themselves (see swim_handler_acquire): every handler either is counted
+     * before the detach, and waited for below, or reads a NULL ctx. */
+    ABT_mutex_lock(ABT_MUTEX_MEMORY_GET_HANDLE(&g_swim_attach_mtx));
     if(ctx->ping_rpc_id) margo_register_data(ctx->mid, ctx->ping_rpc_id, NULL, NULL);
     if(ctx->ping_req_rpc_id) margo_register_data(ctx->mid, ctx->ping_req_rpc_id, NULL, NULL);
     if(ctx->announce_rpc_id) margo_register_data(ctx->mid, ctx->announce_rpc_id, NULL, NULL);
+    ABT_mutex_unlock(ABT_MUTEX_MEMORY_GET_HANDLE(&g_swim_attach_mtx));
     swim_drain_inflight(ctx);
 
     /* Destroy the timer now that no callback is running. */
