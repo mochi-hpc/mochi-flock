@@ -45,6 +45,9 @@ typedef struct flock_provider {
     /* RPC identifiers for clients */
     hg_id_t get_view_id;
     /* ... add other RPC identifiers here ... */
+    /* number of RPC handlers currently using the provider */
+    int             inflight;
+    ABT_cond_memory inflight_cond; // signalled when inflight drops to zero
 } flock_provider;
 
 #endif

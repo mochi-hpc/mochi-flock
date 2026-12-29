@@ -22,6 +22,11 @@
 
 static void flock_finalize_provider(void* p);
 
+/* Protects the data attached to the client RPCs and the providers' inflight
+ * counts. A handler must get the provider and count itself in one step, so the
+ * mutex cannot live in the provider. */
+static ABT_mutex_memory g_inflight_mtx = ABT_MUTEX_INITIALIZER;
+
 /* global array of up to 64 registered backends */
 #define FLOCK_MAX_NUM_BACKENDS 64
 static flock_backend_impl* g_flock_backend_types[FLOCK_MAX_NUM_BACKENDS] = {0};
@@ -306,9 +311,22 @@ flock_return_t flock_provider_register(
     }
 
     /* register RPCs */
+    /* A previous provider with this ID may have left the RPC registered, bound
+     * to another pool: registering again does not change the pool, hence the
+     * call to margo_rpc_set_pool below. */
+    ABT_pool  wanted_pool = p->pool, current_pool = ABT_POOL_NULL;
+    hg_bool_t registered  = HG_FALSE;
+    if(wanted_pool == ABT_POOL_NULL)
+        margo_get_handler_pool(mid, &wanted_pool);
+    margo_provider_registered_name(
+        mid, "flock_get_view", provider_id, &id, &registered);
+    if(registered != HG_TRUE || margo_rpc_get_pool(mid, id, &current_pool) != HG_SUCCESS)
+        current_pool = wanted_pool;
     id = MARGO_REGISTER_PROVIDER(mid, "flock_get_view",
             get_view_in_t, get_view_out_t,
-            flock_get_view_ult, provider_id, p->pool);
+            flock_get_view_ult, provider_id, current_pool);
+    if(current_pool != wanted_pool)
+        margo_rpc_set_pool(mid, id, wanted_pool);
     margo_register_data(mid, id, (void*)p, NULL);
     p->get_view_id = id;
     /* FIXME: add other RPC registration here */
@@ -364,7 +382,27 @@ static void flock_finalize_provider(void* p)
     flock_provider_t provider = (flock_provider_t)p;
     margo_trace(provider->mid, "[flock] Finalizing provider");
 
-    /* Stop the backend first. destroy_group cancels the backend's timers,
+    /* Detach the provider from its own RPCs, then wait for the handlers that are
+     * using it (they call into the backend, so this must happen before the
+     * backend is destroyed). get_view is currently the only flock-owned RPC;
+     * handle any other one the same way.
+     * The RPC is not deregistered: margo_deregister() frees the mercury RPC
+     * record even if requests for it have been received and not yet handled.
+     * It is moved to the handler pool so that it does not hold on to the
+     * provider's pool. */
+    /* get_view_id is 0 if registration failed before the RPC was registered */
+    if(provider->get_view_id) {
+        ABT_mutex mtx  = ABT_MUTEX_MEMORY_GET_HANDLE(&g_inflight_mtx);
+        ABT_cond  cond = ABT_COND_MEMORY_GET_HANDLE(&provider->inflight_cond);
+        ABT_mutex_lock(mtx);
+        margo_register_data(provider->mid, provider->get_view_id, NULL, NULL);
+        while(provider->inflight > 0)
+            ABT_cond_wait(cond, mtx);
+        ABT_mutex_unlock(mtx);
+        margo_rpc_set_pool(provider->mid, provider->get_view_id, ABT_POOL_NULL);
+    }
+
+    /* Stop the backend next. destroy_group cancels the backend's timers,
      * deregisters its RPCs, and drains any in-flight handlers, so that after
      * this call nothing can invoke dispatch_member_update/dispatch_metadata_update
      * anymore. This must happen before the update-callbacks lock and list (which
@@ -373,19 +411,14 @@ static void flock_finalize_provider(void* p)
         provider->group->fn->destroy_group(provider->group->ctx);
     free(provider->group);
 
-    /* Deregister the provider's own RPCs and identity. get_view is currently the
-     * only flock-owned RPC; register any others here and deregister them too. */
     margo_provider_deregister_identity(provider->mid, provider->provider_id);
-    /* get_view_id is 0 if registration failed before the RPC was registered */
-    if(provider->get_view_id)
-        margo_deregister(provider->mid, provider->get_view_id);
 
     /* destroy the gateway's context */
     if(provider->gateway)
         provider->gateway->fn->destroy_gateway(provider->gateway->ctx);
     free(provider->gateway);
 
-    /* The backend is stopped and the RPCs are gone: no dispatch can run anymore,
+    /* The backend is stopped and the RPCs are detached: no dispatch can run anymore,
      * so it is now safe to free the update-callbacks lock and list. */
     ABT_rwlock_free(&provider->update_callbacks_lock);
     update_callback_t u = provider->update_callbacks;
@@ -490,7 +523,17 @@ static void flock_get_view_ult(hg_handle_t h)
 
     /* find the provider */
     const struct hg_info* info = margo_get_info(h);
+    ABT_mutex mtx = ABT_MUTEX_MEMORY_GET_HANDLE(&g_inflight_mtx);
+    ABT_mutex_lock(mtx);
     flock_provider_t provider = (flock_provider_t)margo_registered_data(mid, info->id);
+    if(provider) provider->inflight += 1;
+    ABT_mutex_unlock(mtx);
+
+    /* the provider was destroyed after this request was received */
+    if(!provider) {
+        err.ret = FLOCK_ERR_INVALID_PROVIDER;
+        goto error;
+    }
 
     /* Read provider->group with acquire semantics: this handler is live before
      * flock_provider_register() publishes the group (that store is a matching
@@ -513,6 +556,12 @@ static void flock_get_view_ult(hg_handle_t h)
 
 finish:
     margo_destroy(h);
+    if(provider) {
+        ABT_mutex_lock(mtx);
+        if(--provider->inflight == 0)
+            ABT_cond_broadcast(ABT_COND_MEMORY_GET_HANDLE(&provider->inflight_cond));
+        ABT_mutex_unlock(mtx);
+    }
     return;
 
 error:
